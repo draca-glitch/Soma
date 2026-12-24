@@ -42,12 +42,12 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from soma_lib import attributable, pulse_line, read_payload
+from soma_lib import names_no_session, pulse_line, read_payload
 
 
 def main() -> int:
     raw, payload = read_payload()
-    if raw is None or (raw.strip() and not attributable(payload)):
+    if names_no_session(raw, payload):
         return 0
     try:
         line = pulse_line(hook_input=payload)

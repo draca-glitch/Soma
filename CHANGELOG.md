@@ -8,6 +8,16 @@ Soma is pre-1.0: minor bumps may include incompatible changes when the cost of c
 
 Next probable: efference-copy tagging (mark strain as self-caused when it follows the agent's own heavy tool calls vs unexplained), and the cheap-sense backlog (inode pct, reboot recency, clock-sync guard, battery/VRAM classes).
 
+## [0.12.2] - 2026-12-24
+
+What the 0.12.1 audit fixes left open.
+
+### Fixed
+- **The evaluator's response windows closed at the first tool call**: transcripts store tool results as `user` entries, and any `user` entry ended a window, flagged and control alike, so most of what the agent did after a line was never scored. A window now runs to the next prompt somebody typed (or the `--window` limit). Not a typed prompt: a tool result, a meta, hook or peer entry, a compaction summary, a subagent's entry, a task notification, a local command and its output, an interrupt mark. The entry's `origin` decides where there is one, the shape of its text where there is none. A prompt typed while the agent works is stored as a `queued_command` attachment, and it closes the window too. The prompt a prompt-hook line came with may be stamped just after it: one typed prompt within 5 s is passed over, unless one stands within the 5 s before the line; after a pulse line any typed prompt closes the window. `active-win` counts windows with assistant activity only. Rates from earlier versions are not comparable.
+- **The prompt hook on a payload that names no session** (unparseable, or no session id) prints the host's condition only: no `self`, `ctx`, `peers`, `HEAD`, `bg` or compaction part, and `SELF` does not force the line. It used to take the context fill from whatever transcript path the payload held and to print the process tree it happened to run under. 0.12.1 closed this for the pulse only. Empty stdin (a manual run) is as before.
+- **Stray `tmp????????` directories in the checkout** did not come from the suite or the hooks: throwaway scripts run from the repo root made them (two are from a benchmark that called `mkdtemp(dir=os.getcwd())`, the origin of the other six is not known). `tests/conftest.py` now fails a run that leaves anything new in the checkout's root.
+- Tests: 462 to 507 (`tests/test_audit_0122.py`). Two in `tests/test_soma_ctx.py` that feed the prompt hook unparseable input now also require that the line has no `self` part.
+
 ## [0.12.1] - 2026-12-24
 
 Fixes from the first full audit.

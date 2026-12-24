@@ -22,6 +22,9 @@ their absence clocks started, so the mid-turn pulse hook neither repeats a condi
 re-announces one that flickers inside the hold. A session's first contact reports the
 OOM/ECC events the host has seen since its last sample, then takes its own baseline.
 
+A payload that does not parse or names no session gets the host's condition only: no self,
+ctx, peers, bg or compaction part. Empty stdin (a manual run) keeps the self part.
+
 A healthy box stays silent. Logic lives in soma_lib.py; this hook is just
 the renderer plus the emission log. It never raises into the prompt path.
 
@@ -38,7 +41,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from soma_lib import line_for_mode, read_payload
+from soma_lib import line_for_mode, names_no_session, read_payload
 
 
 def main() -> int:
@@ -51,7 +54,7 @@ def main() -> int:
         return 0
 
     try:
-        line = line_for_mode(mode, hook_input=payload)
+        line = line_for_mode(mode, hook_input=payload, host_only=names_no_session(raw, payload))
         if line:
             print(line)
     except Exception:

@@ -937,7 +937,7 @@ def render(state: dict, a: dict) -> str:
 def line_for_mode(mode: str, proc_root: str = "/proc", mounts=None, services=None,
                   hwmon_root: str = "/sys/class/hwmon", sys_root: str = "/sys",
                   state_dir: str | None = None, now: float | None = None,
-                  hook_input: dict | None = None) -> str | None:
+                  hook_input: dict | None = None, host_only: bool = False) -> str | None:
     """Top-level: gather, diff against the persisted baseline, assess, persist,
     return the line to print or None to stay silent.
 
@@ -945,12 +945,19 @@ def line_for_mode(mode: str, proc_root: str = "/proc", mounts=None, services=Non
     feed the context-window segment (soma_ctx). A full context (CTX), a quota projected
     to run out before its reset (QUOTA) or a model change (MODEL, said once) makes the
     line emit in pressure mode, but none of them enters last_flags: it is not a
-    body condition and must not register as a transition in the pulse hook."""
+    body condition and must not register as a transition in the pulse hook.
+
+    host_only: the caller cannot be named (names_no_session), so the line carries the host's
+    condition alone, without any part that belongs to a session, its process tree included."""
     if mode == "off":
         return None
+    if host_only:
+        hook_input = None
     now = now if now is not None else time.time()
     state, prev, host_events, trends, doc = _sample(proc_root, mounts, services, hwmon_root, sys_root,
                                                     state_dir, now)
+    if host_only:
+        state["self"] = None
     counters = state.get("counters", {})
     sid = _hook_sid(hook_input)
     sdoc = _read_session(PULSE_SUBDIR, sid, state_dir) if sid else None
@@ -1061,6 +1068,13 @@ def attributable(payload) -> bool:
     """Whether a hook payload names a session."""
     sid = payload.get("session_id") if isinstance(payload, dict) else None
     return isinstance(sid, str) and any(c.isascii() and c.isalnum() for c in sid)
+
+
+def names_no_session(raw, payload) -> bool:
+    """Whether read_payload's result is a hook call that cannot be tied to a session: stdin
+    unreadable, or content that does not parse or carries no session id. Empty stdin is a manual
+    run, not this."""
+    return raw is None or (bool(raw.strip()) and not attributable(payload))
 
 
 def _hook_sid(hook_input) -> str | None:

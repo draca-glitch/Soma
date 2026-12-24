@@ -27,7 +27,9 @@ EXCLUDED_FLAGS, or one this script does not know, is counted but not scored.
 
 Only activity of the session a line was said to counts. Emission records
 carry the session id ("sid") since 0.12.1; older ones cannot be attributed
-and are left out of the comparison. Rotated logs (<log>.1 to .N) are read too.
+and are left out of the comparison. A response window runs to the next prompt
+somebody typed: tool results, hook and system text, notifications and command
+output are stored as "user" entries too and do not close it. Rotated logs (<log>.1 to .N) are read too.
 
 Privacy: reads transcripts in place, writes nothing but aggregate counts
 to stdout. No prompt or response text leaves the process.
@@ -162,13 +164,48 @@ def load_emissions(path: Path, since) -> list:
     return out
 
 
+# How text the harness wrote into a "user" entry begins, for entries that carry no origin.
+HARNESS_TEXT = ("<task-notification>", "<system-reminder>", "<local-command-", "<command-name>",
+                "<bash-", "[Request interrupted")
+
+# The prompt a line was said with can be stamped a moment after the line itself.
+OWN_PROMPT_S = 5
+
+
+def is_typed_prompt(rec: dict) -> bool:
+    """Whether a transcript entry is a prompt somebody typed, not a tool result, a meta or hook
+    entry, a compaction summary, a subagent's entry or the output of a local command. A prompt
+    typed while the agent works is stored as a queued_command attachment, not as a "user" entry."""
+    if rec.get("type") == "attachment":
+        queued = rec.get("attachment")
+        if not isinstance(queued, dict) or queued.get("type") != "queued_command" \
+                or queued.get("commandMode") != "prompt":
+            return False
+        rec = {"isSidechain": rec.get("isSidechain"), "isMeta": rec.get("isMeta") or queued.get("isMeta"),
+               "origin": queued.get("origin"), "message": {"content": queued.get("prompt")}}
+    if any(rec.get(k) for k in ("isSidechain", "isMeta", "isCompactSummary", "isVisibleInTranscriptOnly",
+                                "toolUseResult")):
+        return False
+    content = (rec.get("message") or {}).get("content")
+    if isinstance(content, str):
+        content = [{"type": "text", "text": content}]
+    blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+    if not blocks or any(b.get("type") == "tool_result" for b in blocks):
+        return False
+    origin = rec.get("origin")
+    if isinstance(origin, dict) and origin.get("kind"):
+        return origin["kind"] == "human"
+    text = " ".join(b.get("text") or "" for b in blocks if b.get("type") == "text")
+    return not text.lstrip().startswith(HARNESS_TEXT)
+
+
 def iter_transcript_events(root: Path, lo, hi):
     """Yield (ts, role, text, bash_commands, session id) for events inside [lo, hi].
 
     Only opens transcript files whose mtime falls at or after lo, which
     bounds IO on large histories. Tolerant of shape drift: anything without
-    a parseable timestamp or role is skipped, and so is a subagent's entry: the
-    line was said to the main agent.
+    a parseable timestamp or role is skipped, and so is a subagent's entry (the
+    line was said to the main agent) and a user entry nobody typed.
     """
     if not root.exists():
         return
@@ -190,7 +227,11 @@ def iter_transcript_events(root: Path, lo, hi):
                     if ts is None or ts < lo or ts > hi:
                         continue
                     role = rec.get("type") or (rec.get("message") or {}).get("role") or ""
+                    if role == "attachment":
+                        role = "user"
                     if role not in ("user", "assistant") or rec.get("isSidechain"):
+                        continue
+                    if role == "user" and not is_typed_prompt(rec):
                         continue
                     text_parts, commands = [], []
                     content = (rec.get("message") or {}).get("content")
@@ -232,7 +273,8 @@ def evaluate(emissions: list, transcripts: Path, window_s: int) -> dict:
     emissions = [e for e in emissions if e.get("sid")]
     if not emissions:
         return {}
-    lo = min(e["ts"] for e in emissions)
+    own = timedelta(seconds=OWN_PROMPT_S)
+    lo = min(e["ts"] for e in emissions) - own
     hi = max(e["ts"] for e in emissions) + timedelta(seconds=window_s)
     sids = {e["sid"] for e in emissions}
     by_session = defaultdict(list)
@@ -248,13 +290,19 @@ def evaluate(emissions: list, transcripts: Path, window_s: int) -> dict:
     for em in emissions:
         end = em["ts"] + timedelta(seconds=window_s)
         window = []
+        own_prompt_due = em["src"] == "state"
         for event in by_session.get(em["sid"], ()):
             if event[0] <= em["ts"]:
+                if event[1] == "user" and event[0] >= em["ts"] - own:
+                    own_prompt_due = False
                 continue
             if event[0] > end:
                 break
-            if event[1] == "user" and window:
-                break  # response window closes at the next user turn
+            if event[1] == "user":
+                if own_prompt_due and not window and event[0] <= em["ts"] + own:
+                    own_prompt_due = False
+                    continue
+                break
             window.append(event)
         if not em["flags"]:
             controls.append(window)
@@ -337,7 +385,7 @@ def main() -> int:
     print(f"log: {args.log}")
     print(f"emissions: {len(emissions)} ({flagged} flag-class observations, {control} healthy controls, "
           f"{unattributed} without a session id left out)")
-    print(f"response window: {args.window}s, closes at next user turn\n")
+    print(f"response window: {args.window}s, closes at the next typed prompt\n")
     print(render(stats))
     if control:
         print("\nack% vs ctl-ack% and act% vs ctl-act% (same vocabulary, healthy lines) is the behavior-shift signal.")

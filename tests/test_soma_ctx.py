@@ -358,6 +358,7 @@ def test_hook_script_end_to_end(tmp_path):
     r = subprocess.run([sys.executable, str(HOOKS / "soma-state.py")], input="not json",
                        capture_output=True, text=True, env=env, timeout=10)
     assert r.returncode == 0 and r.stdout.startswith("[system-state]") and "ctx" not in r.stdout
+    assert " self " not in r.stdout  # 0.12.2: no session, so the host's condition only
 
 
 # --- pre-release verification round: guarded import, bounds, gaps ---------------------
@@ -424,6 +425,7 @@ def test_hook_survives_deeply_nested_json(tmp_path):
     env = _quiet_env(tmp_path / "state", SOMA_MODE="always")
     r = _run(HOOKS / "soma-state.py", "[" * 200000, env)
     assert r.returncode == 0 and r.stdout.startswith("[system-state]") and r.stderr == ""
+    assert " self " not in r.stdout
 
 
 def test_transcript_fifo_does_not_block(tmp_path):
