@@ -22,8 +22,8 @@ import stat
 import time
 from datetime import datetime
 
-from soma_ctx import (OFF_VALUES, PRUNE_AGE_S, PRUNE_EVERY_S, TAIL_MAX_BYTES, _k, safe_id, state_dir,
-                      transcript_tokens)
+from soma_ctx import (OFF_VALUES, PRUNE_AGE_S, PRUNE_EVERY_S, TAIL_MAX_BYTES, _k, clean_text, private_dir,
+                      safe_id, state_dir, transcript_tokens)
 
 SUBDIR = "soma-compact"
 READ_MAX_BYTES = 64 * 1024 * 1024   # never read more than this from the transcript's end
@@ -280,7 +280,7 @@ def _dir(sdir) -> str:
 def _atomic(path: str, data: str, mode: int = 0o600) -> bool:
     tmp = f"{os.path.dirname(path)}/.{os.path.basename(path)}.{os.getpid()}.tmp"
     try:
-        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        private_dir(os.path.dirname(path), os.path.dirname(os.path.dirname(path)))
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(data)
@@ -323,6 +323,12 @@ def _prune(d: str, now: float) -> None:
         os.utime(marker)
     except OSError:
         return
+
+
+def prune(sdir=None, now: float | None = None) -> None:
+    """The hourly prune for the regular hooks, so the last index of a host that never compacts
+    again (it holds the user's words) still goes after 3 days. One stat when it is not due."""
+    _prune(_dir(sdir), time.time() if now is None else now)
 
 
 def read_state(sid, sdir=None) -> dict | None:
@@ -555,7 +561,7 @@ def segment(doc: dict) -> str:
     dropped = doc.get("dropped") if isinstance(doc.get("dropped"), dict) else {}
     parts = [f"{dropped[c]} {c if dropped[c] != 1 else SINGULAR[c]}" for c in CLASSES if isinstance(dropped.get(c), int) and dropped[c] > 0]
     if parts:
-        return out + " · dropped: " + ", ".join(parts) + f" → {doc.get('index_file')}"
+        return out + " · dropped: " + ", ".join(parts) + f" → {clean_text(doc.get('index_file'), 512)}"
     return out + " · nothing dropped"
 
 

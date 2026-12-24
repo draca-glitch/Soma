@@ -48,7 +48,7 @@ import stat
 import time
 
 try:
-    from soma_ctx import read_session_json, safe_id, state_dir, write_session_json
+    from soma_ctx import clean_text, private_dir, read_session_json, safe_id, state_dir, write_session_json
 except Exception:  # without the store nothing is recorded, so nothing is said
     def safe_id(session_id):
         return None
@@ -62,6 +62,12 @@ except Exception:  # without the store nothing is recorded, so nothing is said
     def state_dir(override=None):
         return override or ""
 
+    def private_dir(d, sdir=None):
+        raise OSError("no store")
+
+    def clean_text(value, cap):
+        return "?"
+
 WORK_SUBDIR = "soma-work"
 OFF_VALUES = ("0", "off", "false", "no")
 SHELLS = {"bash", "sh", "dash", "zsh", "fish"}
@@ -70,6 +76,10 @@ MARKER = b"CLAUDE_PID="
 HOOK_MARK = b"\0CLAUDE_PROJECT_DIR="  # hook and statusline children carry it, Bash-tool shells do not
 MAX_LEVELS = 40
 REWALK_S = 60.0
+UNREADABLE = "(unreadable)"
+REF_MAX, REF_SHOWN, COMM_SHOWN = 255, 60, 15
+# git's own rules for a ref name, narrowed to letters, digits and the punctuation branch names use
+REF_NAME = re.compile(r"(?!.*(?:\.\.|@\{|\.lock(?:/|\Z)))[\w@+#=,%-][\w.@+#=,%-]*(?:/[\w@+#=,%-][\w.@+#=,%-]*)*(?<!\.)")
 GIT_WORD = re.compile(r"(?:^|[;&|(\s])git(?:\s|$)")
 
 
@@ -144,13 +154,25 @@ def resolve(path, net=()) -> str | None:
     """realpath without ever touching a path under a mount in net: component by component, each
     checked by string before its lstat, at most MAX_LEVELS symlinks. None when it would cross
     into such a mount or cannot be resolved."""
-    if not isinstance(path, str) or not os.path.isabs(path) or under(path, net):
-        return None
+    return _follow(path, net)[0]
+
+
+def crosses(path, net=()) -> bool:
+    """Whether path is under a mount in net or a symlink on the way leads into one."""
+    return bool(net) and _follow(path, net)[1]
+
+
+def _follow(path, net) -> tuple:
+    """(real path or None, whether the walk stopped at a mount in net)."""
+    if not isinstance(path, str) or not os.path.isabs(path):
+        return None, False
+    if under(path, net):
+        return None, True
     parts, done, links, steps = [p for p in path.split("/") if p], "/", 0, 0
     while parts:
         steps += 1
         if steps > 4096:
-            return None
+            return None, False
         p = parts.pop(0)
         if p == ".":
             continue
@@ -159,22 +181,22 @@ def resolve(path, net=()) -> str | None:
             continue
         cand = os.path.join(done, p)
         if under(cand, net):
-            return None
+            return None, True
         try:
             st = os.lstat(cand)
             if stat.S_ISLNK(st.st_mode):
                 links += 1
                 if links > MAX_LEVELS:
-                    return None
+                    return None, False
                 target = os.readlink(cand)
                 parts = [x for x in target.split("/") if x] + parts
                 if target.startswith("/"):
                     done = "/"
                 continue
         except OSError:
-            return None
+            return None, False
         done = cand
-    return done
+    return done, False
 
 
 def toplevel(cwd: str, net=()) -> str | None:
@@ -195,9 +217,21 @@ def toplevel(cwd: str, net=()) -> str | None:
     return None
 
 
+def plausible_ref(ref) -> str:
+    """ref when it could be a real one-line ref name, else UNREADABLE: anyone who can write in the
+    checkout can write .git/HEAD, and what it holds goes into the model's context."""
+    ok = isinstance(ref, str) and len(ref) <= REF_MAX and REF_NAME.fullmatch(ref) is not None
+    return ref if ok else UNREADABLE
+
+
+def _shown(ref) -> str:
+    return clean_text(plausible_ref(ref), REF_SHOWN)
+
+
 def head_ref(top: str, net=()) -> str | None:
-    """The branch HEAD points at (refs/heads/ stripped), or the first 7 characters of a detached
-    hash; None when HEAD is missing, empty, not a regular file or unparseable."""
+    """The branch HEAD points at (refs/heads/ stripped), UNREADABLE when that is no plausible ref
+    name, or the first 7 characters of a detached hash; None when HEAD is missing, empty, not a
+    regular file or unparseable."""
     try:
         gd = _git_dir(top, net)
         head = _read_regular(os.path.join(gd, "HEAD")) if gd else None
@@ -205,6 +239,7 @@ def head_ref(top: str, net=()) -> str | None:
         if head.startswith("ref:"):
             ref = head[4:].strip()
             ref = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+            ref = plausible_ref(ref) if ref else None
         elif len(head) >= 7 and all(c in "0123456789abcdef" for c in head):
             ref = head[:7]
         else:
@@ -367,7 +402,7 @@ def leftovers(table: dict, proc_root: str, self_pid: int, min_age: float) -> dic
 def bg_segment(bg: dict) -> str:
     age = bg["oldest_s"]
     shown = f"{age // 60}m" if age < 7200 else f"{age // 3600}h"
-    return f"bg {bg['count']} (oldest {shown} {bg['name']})"
+    return f"bg {bg['count']} (oldest {shown} {clean_text(bg['name'], COMM_SHOWN)})"
 
 
 # ---- per-session state and the said-once claim ----------------------------------------------
@@ -386,7 +421,7 @@ def _claim(sdir, sid, prev_ts) -> str | None:
         and prev_ts == prev_ts and abs(prev_ts) < 1e12 else 0
     path = os.path.join(state_dir(sdir), WORK_SUBDIR, f"{sid}.{key}.claim")
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        private_dir(os.path.dirname(path), sdir)
         os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
         return path
     except OSError:
@@ -462,7 +497,7 @@ def work_reading(hook_input, table, proc_root: str = "/proc", sdir=None, now=Non
                     own = pulse and hook_input.get("tool_name") == "Bash" and isinstance(cmd, str) \
                         and GIT_WORD.search(cmd) is not None
                     if not own:
-                        head_seg = f"HEAD {new['head']}→{ref} since last {'tool call' if pulse else 'prompt'}"
+                        head_seg = f"HEAD {_shown(new['head'])}→{_shown(ref)} since last {'tool call' if pulse else 'prompt'}"
                 new["top"], new["head"] = top, ref
         if _on("SOMA_PEERS") and table and not (cwd and under(cwd, net)):
             pr = peers(table, proc_root, self_pid, (where or {}).get("real") or cwd, net,

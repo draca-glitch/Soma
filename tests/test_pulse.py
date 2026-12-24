@@ -222,12 +222,12 @@ def test_hook_hostile_stdin(tmp_path, stdin):
     assert not (tmp_path / "etc").exists()
     for p in sd.rglob("*"):
         assert ".." not in p.name
-    # with a forced flag the output is exactly one JSON object of the documented shape
-    # (or nothing, for the one payload that names a subagent)
+    # with a forced flag the output is exactly one JSON object of the documented shape, or
+    # nothing for a payload that names no session (empty stdin is no payload: host-wide)
     sd2 = tmp_path / "state2"
     r = _run(HOOKS / "soma-pulse.py", stdin, _env(sd2, SOMA_MEM_AVAIL_PCT="101"))
     assert r.returncode == 0 and r.stderr == ""
-    if stdin == '{"agent_id": {"a": 1}}':
+    if stdin and "etc/x" not in stdin and '"aaaa' not in stdin:
         assert r.stdout == ""
         return
     assert r.stdout.endswith("\n") and r.stdout.count("\n") == 1

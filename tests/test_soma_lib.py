@@ -23,7 +23,7 @@ def test_parse_meminfo():
 
 def test_parse_loadavg():
     assert soma_lib.parse_loadavg("1.20 2.30 3.40 1/234 5678") == (1.2, 2.3, 3.4)
-    assert soma_lib.parse_loadavg("garbage") == (0.0, 0.0, 0.0)
+    assert soma_lib.parse_loadavg("garbage") is None
 
 
 def test_human_kb():
@@ -368,8 +368,8 @@ def test_compute_trends_mem_drain_and_tte():
 def test_compute_trends_disk_fill_and_top_growth():
     state = _healthy_state(
         disks=[{"mount": "/", "pct": 50.0, "free_kb": 190000000}],
-        top={"name": "mnemos-mcp", "rss_kb": 11000000})
-    anchor = _anchor(ts=0.0, top={"name": "mnemos-mcp", "rss_kb": 9000000})
+        top={"name": "mnemos-mcp", "pid": 5, "start": 9, "rss_kb": 11000000})
+    anchor = _anchor(ts=0.0, top={"name": "mnemos-mcp", "pid": 5, "start": 9, "rss_kb": 9000000})
     t = soma_lib.compute_trends(state, anchor, now=3600.0)
     assert t["disks"]["/"]["gb_h"] > 9  # ~9.5G/h fill
     assert t["disks"]["/"]["ttf_h"] < 20
@@ -698,13 +698,13 @@ def test_render_small_file_share_not_noted():
 
 
 def test_snapshot_anchor_carries_anon():
-    state = _healthy_state(top={"name": "mnemos", "rss_kb": 2900000, "anon_kb": 2850000})
+    state = _healthy_state(top={"name": "mnemos", "pid": 5, "start": 9, "rss_kb": 2900000, "anon_kb": 2850000})
     anchor = soma_lib.snapshot_anchor(state, 0.0)
-    assert anchor["top"] == {"name": "mnemos", "rss_kb": 2900000, "anon_kb": 2850000}
+    assert anchor["top"] == {"name": "mnemos", "pid": 5, "start": 9, "rss_kb": 2900000, "anon_kb": 2850000}
 
 
 def test_compute_trends_top_growth_on_anon():
-    state = _healthy_state(top={"name": "seeder", "rss_kb": 20000000, "anon_kb": 10000000})
-    anchor = _anchor(ts=0.0, top={"name": "seeder", "rss_kb": 9000000, "anon_kb": 9000000})
+    state = _healthy_state(top={"name": "seeder", "pid": 5, "start": 9, "rss_kb": 20000000, "anon_kb": 10000000})
+    anchor = _anchor(ts=0.0, top={"name": "seeder", "pid": 5, "start": 9, "rss_kb": 9000000, "anon_kb": 9000000})
     t = soma_lib.compute_trends(state, anchor, now=3600.0)
     assert abs(t["top_gb_h"] - (1000000 / 1048576)) < 1e-6

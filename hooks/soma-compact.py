@@ -22,7 +22,7 @@ from pathlib import Path
 
 def main() -> int:
     try:
-        raw = sys.stdin.read(1 << 22)
+        raw = sys.stdin.buffer.read().decode("utf-8", "replace")
         payload = json.loads(raw) if raw.strip() else None
         if not isinstance(payload, dict):
             return 0

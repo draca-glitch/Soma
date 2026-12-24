@@ -24,7 +24,8 @@ new kill or error is announced. Delivery is per session
 (<state_dir>/soma-pulse/<session_id>.json: told level flags plus the session's
 own OOM/ECC counter baseline), so two sessions each hear a transition or an
 event once. A tool call inside a subagent (stdin carries agent_id) announces
-nothing and leaves the session file alone; the main agent hears it itself.
+nothing and leaves the session file alone; the main agent hears it itself. A
+payload that names no session prints nothing: whom it was for is unknown.
 
 Usage in settings.json (PostToolUse, no matcher so every tool is sampled;
 the timeout is in SECONDS):
@@ -41,20 +42,13 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from soma_lib import pulse_line
+from soma_lib import attributable, pulse_line, read_payload
 
 
 def main() -> int:
-    try:
-        raw = sys.stdin.read(1 << 20)
-    except Exception:
-        raw = ""
-    try:
-        payload = json.loads(raw) if raw.strip() else None
-    except Exception:  # ValueError, RecursionError on absurd nesting, anything else
-        payload = None
-    if not isinstance(payload, dict):
-        payload = None
+    raw, payload = read_payload()
+    if raw is None or (raw.strip() and not attributable(payload)):
+        return 0
     try:
         line = pulse_line(hook_input=payload)
         if line:

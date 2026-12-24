@@ -36,6 +36,24 @@ def _env(monkeypatch, tmp_path):
     monkeypatch.setattr(soma_host, "PROBE", lambda p: None)
 
 
+class Calls:
+    """The paths a probe was called with, in a file: probes run in child processes."""
+
+    def __init__(self, tmp_path):
+        self.file = tmp_path / f"calls-{id(self)}"
+        self.file.write_text("")
+
+    def append(self, item):
+        with open(self.file, "a") as f:
+            f.write(json.dumps(item) + "\n")
+
+    def clear(self):
+        self.file.write_text("")
+
+    def list(self):
+        return [json.loads(x) for x in self.file.read_text().splitlines()]
+
+
 def _never(path):
     threading.Event().wait()
 
@@ -90,7 +108,8 @@ def _state(tmp_path):
 
 def test_net_mounts_from_proc_mounts(tmp_path):
     proc = _proc(tmp_path, mounts=MOUNTS)
-    assert soma_host.net_mounts(proc) == ["/mnt/nas", "/mnt/nfs", "/mnt/my box", "/mnt/old", "/mnt/s3", "/mnt/vm"]
+    assert soma_host.net_mounts(proc) == ["/mnt/nas", "/mnt/nfs", "/mnt/my box", "/mnt/old", "/mnt/s3", "/mnt/vm",
+                                          "/mnt/fake"]  # any fuse.* type has a daemon that can hang
 
 
 def test_net_mounts_absent_file_is_empty(tmp_path):
@@ -123,8 +142,8 @@ def test_healthy_and_failing_probes_are_not_stale():
     assert soma_host.stale_mounts(["/a"], {}, 1000.0, probe=boom) == ([], {})
 
 
-def test_backoff_then_recovery():
-    calls = []
+def test_backoff_then_recovery(tmp_path):
+    calls = Calls(tmp_path)
 
     def counting(p):
         calls.append(p)
@@ -132,10 +151,10 @@ def test_backoff_then_recovery():
     assert stale == ["/m"]
     # inside 60 s the stale mount is not probed again and stays stale
     stale, rec = soma_host.stale_mounts(["/m"], rec, 1059.0, probe=counting, timeout_s=0.05)
-    assert calls == [] and stale == ["/m"] and rec == {"/m": 1000.0}
+    assert calls.list() == [] and stale == ["/m"] and rec == {"/m": 1000.0}
     # after 60 s it is probed again; an answer clears it
     stale, rec = soma_host.stale_mounts(["/m"], rec, 1060.0, probe=counting, timeout_s=0.05)
-    assert calls == ["/m"] and stale == [] and rec == {}
+    assert calls.list() == ["/m"] and stale == [] and rec == {}
 
 
 def test_backoff_rearms_while_still_stale():
@@ -143,12 +162,12 @@ def test_backoff_rearms_while_still_stale():
     assert stale == ["/m"] and rec == {"/m": 1070.0}
 
 
-def test_clock_backwards_and_junk_record_reprobe():
-    calls = []
+def test_clock_backwards_and_junk_record_reprobe(tmp_path):
+    calls = Calls(tmp_path)
     for rec in ({"/m": 5000.0}, {"/m": "x"}, {"/m": float("nan")}, ["/m"], "junk", None, {"/m": True}):
         calls.clear()
         stale, new = soma_host.stale_mounts(["/m"], rec, 1000.0, probe=calls.append, timeout_s=0.05)
-        assert calls == ["/m"] and stale == [] and new == {}, rec
+        assert calls.list() == ["/m"] and stale == [] and new == {}, rec
 
 
 def test_mount_gone_is_dropped_from_record():
@@ -195,12 +214,12 @@ def test_stale_backoff_survives_through_state_and_pulse_recovers(tmp_path, monke
     monkeypatch.setattr(soma_host, "PROBE", _never)
     first = _pulse(tmp_path, proc, 1000.0)
     assert first and "/mnt/nas STALE" in first
-    calls = []
+    calls = Calls(tmp_path)
     monkeypatch.setattr(soma_host, "PROBE", calls.append)
     assert _pulse(tmp_path, proc, 1030.0) is None  # backed off, still stale, nothing new
-    assert calls == []
+    assert calls.list() == []
     rec = _pulse(tmp_path, proc, 1061.0)  # re-probed, answered: recovery (hold 0)
-    assert calls == ["/mnt/nas"] and rec and "STALE" not in rec
+    assert calls.list() == ["/mnt/nas"] and rec and "STALE" not in rec
     assert "stale" not in _state(tmp_path)
 
 
@@ -345,8 +364,8 @@ def test_mount_table_carries_the_source(tmp_path):
     assert soma_host.net_mount_table(proc) == [("//nas/public", "/mnt/nas"), ("//nas/public", "/mnt/nas-rw")]
 
 
-def test_one_probe_per_source_applied_to_every_mount_point():
-    calls = []
+def test_one_probe_per_source_applied_to_every_mount_point(tmp_path):
+    calls = Calls(tmp_path)
 
     def hang(p):
         calls.append(p)
@@ -354,12 +373,12 @@ def test_one_probe_per_source_applied_to_every_mount_point():
     entries = [("//nas/public", "/mnt/nas"), ("//nas/public", "/mnt/nas-rw"), ("srv:/x", "/mnt/x")]
     stale, rec = soma_host.stale_mounts(entries, {}, 1000.0, probe=lambda p: calls.append(p) if p == "/mnt/x" else hang(p),
                                         timeout_s=0.1)
-    assert sorted(calls) == ["/mnt/nas", "/mnt/x"]
+    assert sorted(calls.list()) == ["/mnt/nas", "/mnt/x"]
     assert stale == ["/mnt/nas", "/mnt/nas-rw"] and rec == {"//nas/public": 1000.0}
 
 
-def test_no_probe_inside_the_interval_and_stamp_before_the_call():
-    order, stamps = [], {}
+def test_no_probe_inside_the_interval_and_stamp_before_the_call(tmp_path):
+    order, stamps = Calls(tmp_path), {}
 
     def probe(p):
         order.append(("probe", dict(stamps)))
@@ -369,12 +388,12 @@ def test_no_probe_inside_the_interval_and_stamp_before_the_call():
         order.append(("stamp", dict(s)))
     e = [("//nas/public", "/mnt/nas")]
     soma_host.stale_mounts(e, {}, 1000.0, probe=probe, timeout_s=0.1, stamps=stamps, interval_s=30, stamp=stamp)
-    assert order == [("stamp", {"//nas/public": 1000.0}), ("probe", {"//nas/public": 1000.0})]
+    assert order.list() == [["stamp", {"//nas/public": 1000.0}], ["probe", {"//nas/public": 1000.0}]]
     for t in (1001.0, 1010.0, 1029.9):
         soma_host.stale_mounts(e, {}, t, probe=probe, timeout_s=0.1, stamps=stamps, interval_s=30, stamp=stamp)
-    assert len(order) == 2
+    assert len(order.list()) == 2
     soma_host.stale_mounts(e, {}, 1030.0, probe=probe, timeout_s=0.1, stamps=stamps, interval_s=30, stamp=stamp)
-    assert len(order) == 4 and stamps == {"//nas/public": 1030.0}
+    assert len(order.list()) == 4 and stamps == {"//nas/public": 1030.0}
 
 
 def test_between_probes_the_last_result_stands():
@@ -390,19 +409,19 @@ def test_between_probes_the_last_result_stands():
 
 
 def test_probe_interval_through_the_hook_state(tmp_path, monkeypatch):
-    calls = []
+    calls = Calls(tmp_path)
     monkeypatch.setattr(soma_host, "PROBE", lambda p: calls.append(p))
     proc = _proc(tmp_path, mounts="//nas/public /mnt/nas cifs ro 0 0\n//nas/public /mnt/nas-rw cifs rw 0 0\n")
     for t in (1000.0, 1005.0, 1020.0):
         _line(tmp_path, proc, now=t)
-    assert calls == ["/mnt/nas"]
+    assert calls.list() == ["/mnt/nas"]
     assert _state(tmp_path)["net_probe"] == {"//nas/public": 1000.0}
     _line(tmp_path, proc, now=1031.0)
-    assert len(calls) == 2
+    assert len(calls.list()) == 2
 
 
-def test_stamp_reread_from_disk_just_before_probing():
-    calls, e = [], [("//nas/public", "/mnt/nas")]
+def test_stamp_reread_from_disk_just_before_probing(tmp_path):
+    calls, e = Calls(tmp_path), [("//nas/public", "/mnt/nas")]
     probe = calls.append
 
     def stamp(s):
@@ -411,20 +430,20 @@ def test_stamp_reread_from_disk_just_before_probing():
     st, rec = {}, {}
     out = soma_host.stale_mounts(e, rec, 1000.0, probe=probe, timeout_s=0.1, stamps=st, interval_s=30,
                                  stamp=stamp, reread=lambda: {"//nas/public": 999.98})
-    assert calls == [] and out == ([], {})
+    assert calls.list() == [] and out == ([], {})
     # nothing on disk either: probes
     soma_host.stale_mounts(e, {}, 1000.0, probe=probe, timeout_s=0.1, stamps={}, interval_s=30,
                            stamp=stamp, reread=lambda: {})
-    assert calls == ["stamp", "/mnt/nas"]
+    assert calls.list() == ["stamp", "/mnt/nas"]
     # nothing due: no read at all
     reads = []
     soma_host.stale_mounts(e, {}, 1001.0, probe=probe, timeout_s=0.1, stamps={"//nas/public": 1000.0},
                            interval_s=30, stamp=stamp, reread=lambda: reads.append(1) or {})
-    assert reads == [] and len(calls) == 2
+    assert reads == [] and len(calls.list()) == 2
 
 
 def test_a_parallel_hooks_stamp_on_disk_stops_the_probe(tmp_path, monkeypatch):
-    calls = []
+    calls = Calls(tmp_path)
     monkeypatch.setattr(soma_host, "PROBE", lambda p: calls.append(p))
     proc = _proc(tmp_path, mounts="//nas/public /mnt/nas cifs ro 0 0\n")
     real_roll = soma_lib.roll_state
@@ -436,4 +455,4 @@ def test_a_parallel_hooks_stamp_on_disk_stops_the_probe(tmp_path, monkeypatch):
         return real_roll(prev, state, now)
     monkeypatch.setattr(soma_lib, "roll_state", roll)
     _line(tmp_path, proc, now=1000.0)
-    assert calls == []
+    assert calls.list() == []

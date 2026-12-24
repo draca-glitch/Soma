@@ -17,8 +17,8 @@ def _iso(dt):
     return dt.isoformat()
 
 
-def _emission(ts, flags, src="state"):
-    return {"ts": ts, "flags": flags, "src": src}
+def _emission(ts, flags, src="state", sid="s1"):
+    return {"ts": ts, "flags": flags, "src": src, "sid": sid}
 
 
 def _write_transcript(tmp_path, events):

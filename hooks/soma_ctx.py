@@ -83,6 +83,28 @@ def state_dir(override: str | None = None) -> str:
             or os.path.join(os.path.expanduser("~"), ".claude", "state"))
 
 
+def clean_text(value, cap: int) -> str:
+    """Text from outside the program (a path, a process name, a ref, a model id) made fit for the
+    model's context: anything unprintable (control characters, line and paragraph separators,
+    bidi and zero-width marks, undecodable bytes), angle brackets, backticks and the line's own
+    segment separator become '?', and more than cap characters are cut to cap, ending in '…'."""
+    text = value if isinstance(value, str) else str(value)
+    out = "".join(c if c.isprintable() and c not in "<>`·" else "?" for c in text[:cap + 1])
+    return out if len(out) <= cap else out[:cap - 1] + "…"
+
+
+def private_dir(d: str, sdir: str | None = None) -> None:
+    """Create d, and the state directory above it, owner-only. Existing ones are left as they are."""
+    if not os.path.isdir(d):
+        os.makedirs(state_dir(sdir), mode=0o700, exist_ok=True)
+        os.makedirs(d, mode=0o700, exist_ok=True)
+
+
+def private_opener(path, flags):
+    """For open(..., opener=): a new file is created 0600 whatever the umask."""
+    return os.open(path, flags, 0o600)
+
+
 def safe_id(session_id) -> str | None:
     """The session id reduced to [A-Za-z0-9_-] (it becomes a file name), or None when nothing is left."""
     if not isinstance(session_id, str):
@@ -263,9 +285,9 @@ def write_session_json(subdir: str, sid, doc: dict, sdir: str | None = None, now
             return False
         now = time.time() if now is None else now
         d = os.path.join(state_dir(sdir), subdir)
-        os.makedirs(d, exist_ok=True)
+        private_dir(d, sdir)
         tmp = os.path.join(d, f".{sid}.{os.getpid()}.tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
+        with open(tmp, "w", encoding="utf-8", opener=private_opener) as f:
             f.write(json.dumps(doc))
         os.replace(tmp, os.path.join(d, sid + ".json"))
         tmp = None
@@ -298,7 +320,8 @@ def read_session_json(subdir: str, sid, sdir: str | None = None) -> dict | None:
 
 
 def _maybe_prune(d: str, now: float) -> None:
-    """Remove state and temp files older than PRUNE_AGE_S, at most once per PRUNE_EVERY_S."""
+    """Remove state and temp files older than PRUNE_AGE_S, at most once per PRUNE_EVERY_S, and
+    make a directory an older version created readable by its owner only."""
     marker = os.path.join(d, ".pruned")
     try:
         if 0 <= now - os.stat(marker).st_mtime < PRUNE_EVERY_S:  # a future mtime counts as due
@@ -306,11 +329,12 @@ def _maybe_prune(d: str, now: float) -> None:
     except OSError:
         pass
     try:
+        os.chmod(d, 0o700)
         with os.scandir(d) as it:
             for e in it:
                 if e.name.endswith((".json", ".tmp", ".claim")) and now - e.stat().st_mtime > PRUNE_AGE_S:
                     os.unlink(e.path)
-        with open(marker, "w"):
+        with open(marker, "w", opener=private_opener):
             pass
     except OSError:
         return
@@ -585,6 +609,6 @@ def take_model_notice(sid, sdir: str | None = None, now: float | None = None) ->
         except OSError:
             return None
         write_session_json(MODEL_SUBDIR, s, {"told": model}, sdir, now)
-        return f"model {model} (was {told} until {_hm(ts)})"
+        return f"model {clean_text(model, 60)} (was {clean_text(told, 60)} until {_hm(ts)})"
     except Exception:
         return None

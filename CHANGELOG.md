@@ -8,6 +8,26 @@ Soma is pre-1.0: minor bumps may include incompatible changes when the cost of c
 
 Next probable: efference-copy tagging (mark strain as self-caused when it follows the agent's own heavy tool calls vs unexplained), and the cheap-sense backlog (inode pct, reboot recency, clock-sync guard, battery/VRAM classes).
 
+## [0.12.1] - 2026-12-24
+
+Fixes from the first full audit.
+
+### Security
+- **Outside text no longer reaches the model as it stands**: ref names, mount paths, process names and model ids pass one sanitiser before they are printed (control characters, line breaks, invisible marks, angle brackets, backticks and the line's own separator become `?`; a ref is cut at 60 characters, a path at 80, a process name at 15). `.git/HEAD` must hold one plausible ref name, else it shows as `(unreadable)`. Whatever followed `ref:` used to be printed verbatim, up to 4 KiB with newlines, so a build step in an untrusted checkout could plant text in the next line.
+- **Private state**: state directories are created 0700 and files 0600 (they were 0755 and 0644); Soma's own subdirectories and the log from an older version are tightened in passing. The state directory itself is left as it is when it exists, since other tools share it.
+
+### Fixed
+- **A hung mount can no longer hang or zombie the hook**: probes on network and FUSE mounts run in a short-lived child process that is killed and abandoned at the deadline. They ran in threads, and a thread stuck in the kernel kept the hook a zombie with its stdout open until the mount came back. A child the kernel will not release is recognised by name on later runs and not joined by another. With nothing risky due, no process is started.
+- **More filesystems count as network**: every `fuse.*` type, `fuse`, `fuseblk`, `ceph`, `glusterfs`, `lustre`, `afs`, `davfs`, `beegfs` and `smbfs`, beside the earlier list. A session cwd on one of them was walked on the main thread with no deadline. It now gets no HEAD or peers reading, like any network mount. A root filesystem of such a type (a container) is not counted. An undecodable mount path no longer hides the other mounts.
+- **A process name cut inside a character no longer silences the hook**: names are decoded with replacement. The error swallowed the whole line, LOW_MEM and OOM included, while that process was the top memory holder.
+- **The evaluator's comparison was invalid**: the healthy control had no vocabulary and always scored 0 %, so every flag looked like a shift. Each flag's control is now scored with that flag's own words, on word boundaries ("download" counted as LOAD), and every emitted flag has a vocabulary or a stated exclusion. Emission records carry the session id (`sid`), and only that session's activity counts; records without one are left out.
+- **The pulse reads its whole payload**: tool results over 1 MiB were cut, the session and agent ids were lost with the rest, and a condition already told was announced again, or to a subagent. A payload that names no session now prints nothing instead of falling back to the host-wide record.
+- **Shared memory is held memory**: shmem counted as reclaimable "mapped" pages, so a shmem-heavy process never won `top` nor raised `TOP` or `SELF`. It is read from `/proc/<pid>/status`, only for processes whose shared part is 16 MiB or more.
+- **`GROW` follows one process**, by pid and start time: a second, larger process of the same name read as growth.
+- **A missing reading is left out** of the line: no `MemAvailable` printed `avail 0%(LOW)`, and no `/proc` printed zeros. A pressure resource the kernel does not report shows as `-`.
+- **Bounded leftovers on disk**: `soma-log.jsonl` rotates at 5 MiB with three older generations kept (the evaluator reads them all), and the prompt hook and the pulse prune the compaction index at most hourly, so the last one, which holds the user's words, does not outlive its three days on a host that never compacts again.
+- Tests: 400 to 462 (`tests/test_audit_0121.py`).
+
 ## [0.12.0] - 2026-10-06
 
 ### Added

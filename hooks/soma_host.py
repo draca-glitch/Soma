@@ -3,15 +3,16 @@ Host preconditions for soma (0.12.0): things that make the agent's NEXT action f
 
 Three readings, each cheap and each sensed before the agent acts:
 
-  - stale network mounts: every cifs/smb3/nfs/nfs4/fuse.sshfs/9p mount in
-    /proc/mounts (SOMA_NET_MOUNTS = a comma list to override, 0 = off) is
+  - stale network mounts: every mount in /proc/mounts whose type is in
+    NET_FSTYPES or is a fuse.* one (SOMA_NET_MOUNTS = a comma list to override, 0 = off) is
     probed with statvfs, once per mount source (device field) at most every
     SOMA_NET_PROBE_S (30) s, the attempt stamped in the host-wide state before
-    the probe, in a worker thread under a shared deadline (SOMA_NET_TIMEOUT_MS,
+    the probe, in a short-lived child process under a shared deadline (SOMA_NET_TIMEOUT_MS,
     300). No answer inside it = stale (a dead transport under the mount would
     hang the tool call that touches it). An error that returns (ENOENT,
-    EACCES) is an answer. Abandoned probe threads are daemons and die with the
-    process. While a mount is stale it is re-probed at most every
+    EACCES) is an answer. A child that misses the deadline is killed and
+    abandoned; one the kernel will not let die is recognised by its name on later
+    runs and not joined by another. While a mount is stale it is re-probed at most every
     STALE_BACKOFF_S (60 s), remembered in the host-wide state, so a dead mount
     does not add its timeout to every tool call. Body flag STALE.
     Not stat: a CIFS client answers stat of the root from its cache (0.01 ms,
@@ -28,14 +29,23 @@ Three readings, each cheap and each sensed before the agent acts:
   - reboot pending: /run/reboot-required exists (Debian/Ubuntu). A segment
     only, never a flag; it rides on a line that is emitted anyway. SOMA_REBOOT=0 off.
 
-Pure stdlib (os/threading/time), never raises.
+Pure stdlib, never raises.
 """
 
+import binascii
+import json
+import math
 import os
-import threading
+import select
+import signal
 import time
 
-NET_FSTYPES = {"cifs", "smb3", "nfs", "nfs4", "fuse.sshfs", "9p"}
+# with every fuse.* type (is_net_fstype)
+NET_FSTYPES = {"cifs", "smb3", "smbfs", "nfs", "nfs4", "9p", "ceph", "glusterfs", "lustre", "afs", "davfs",
+               "beegfs", "fuse", "fuseblk"}
+CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+STUCK_AGE_S = 5.0  # a probe process this old was killed long ago and is still there
+REAP_S = 0.02
 PKG_COMMS = {"apt", "apt-get", "aptitude", "dpkg", "unattended-upgr", "autoinstaller"}
 STALE_BACKOFF_S = 60.0
 REBOOT_FILE = "/run/reboot-required"
@@ -66,20 +76,27 @@ def _unescape(field: str) -> str:
     return "".join(out)
 
 
+def is_net_fstype(fstype: str) -> bool:
+    """A filesystem with a server or a daemon behind it that can stop answering."""
+    return fstype in NET_FSTYPES or fstype.startswith("fuse.")
+
+
 def net_mount_table(proc_root: str = "/proc") -> list:
     """[(source, mount point)] of the network mounts in /proc/mounts, in order, deduped by mount
-    point. Ignores SOMA_NET_MOUNTS: the workspace senses use it to stay off these paths."""
+    point. Ignores SOMA_NET_MOUNTS: the workspace senses use it to stay off these paths. A root
+    filesystem of such a type (a container on fuse-overlayfs) is not listed: this process runs
+    from it, and every path would be under it."""
     try:
-        with open(os.path.join(proc_root, "mounts")) as f:
-            text = f.read()
+        with open(os.path.join(proc_root, "mounts"), "rb") as f:
+            text = os.fsdecode(f.read())
     except OSError:
         return []
     out, seen = [], set()
-    for ln in text.splitlines():
-        parts = ln.split()
-        if len(parts) >= 3 and parts[2] in NET_FSTYPES:
+    for ln in text.split("\n"):
+        parts = ln.split(" ")
+        if len(parts) >= 3 and is_net_fstype(parts[2]):
             mp = _unescape(parts[1])
-            if mp not in seen:
+            if mp != "/" and mp not in seen:
                 seen.add(mp)
                 out.append((_unescape(parts[0]), mp))
     return out
@@ -88,48 +105,135 @@ def net_mount_table(proc_root: str = "/proc") -> list:
 def net_mounts(proc_root: str = "/proc") -> list:
     """Network mount points, in /proc/mounts order, deduped. [] when off or unreadable."""
     raw = os.environ.get("SOMA_NET_MOUNTS")
-    if raw is not None:
-        if raw.strip().lower() in OFF:
-            return []
-        return [s.strip() for s in raw.split(",") if s.strip()]
-    try:
-        with open(os.path.join(proc_root, "mounts")) as f:
-            text = f.read()
-    except OSError:
+    if raw is None:
+        return [mp for _, mp in net_mount_table(proc_root)]
+    if raw.strip().lower() in OFF:
         return []
-    out = []
-    for ln in text.splitlines():
-        parts = ln.split()
-        if len(parts) >= 3 and parts[2] in NET_FSTYPES:
-            mp = _unescape(parts[1])
-            if mp not in out:
-                out.append(mp)
-    return out
+    return [s.strip() for s in raw.split(",") if s.strip()]
+
+
+def risky_mounts(proc_root: str = "/proc") -> list:
+    """Every mount point a probe can hang on: the discovered ones plus SOMA_NET_MOUNTS."""
+    return list(dict.fromkeys([mp for _, mp in net_mount_table(proc_root)] + net_mounts(proc_root)))
+
+
+def probe_name(path: str) -> str:
+    """The process name of the child probing path (fits the kernel's 15 characters)."""
+    return f"soma-{binascii.crc32(os.fsencode(path)):08x}"
+
+
+def probe_stuck(table, path: str, proc_root: str = "/proc") -> bool:
+    """Whether an earlier probe of path is still there, killed but held by the kernel. That is the
+    answer already; another probe would only add one more unkillable process per run."""
+    if not isinstance(table, dict):
+        return False
+    name = probe_name(path)
+    starts = [e.get("start") for e in table.values()
+              if e.get("comm") == name and e.get("state") not in ("Z", "X")]
+    starts = [s for s in starts if isinstance(s, int)]
+    if not starts:
+        return False
+    try:
+        with open(os.path.join(proc_root, "uptime")) as f:
+            up = float(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return False
+    return up - min(starts) / CLK_TCK >= STUCK_AGE_S
+
+
+def _probe_child(fn, path: str, wfd: int) -> None:
+    """The child's whole life: detach from the hook, call fn, write the answer, exit. It must not
+    keep the hook's stdout open, since the harness waits for that pipe to close."""
+    try:
+        os.setsid()
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+        for fd in [int(n) for n in os.listdir("/proc/self/fd")]:
+            if fd > 2 and fd != wfd:
+                try:
+                    os.close(fd)
+                except OSError:  # the listing's own descriptor
+                    pass
+        with open("/proc/self/comm", "w") as f:
+            f.write(probe_name(path))
+    except Exception:
+        pass
+    try:
+        value = fn(path)
+        data = json.dumps(value if isinstance(value, (list, dict)) else None)
+    except Exception:  # an error that returns is an answer
+        data = "null"
+    os.write(wfd, data.encode())
+
+
+def _reap(pids: list, timeout_s: float) -> None:
+    """Collect ended children without ever blocking on one the kernel will not let go."""
+    end = time.monotonic() + timeout_s
+    while pids:
+        for pid in list(pids):
+            try:
+                if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                    continue
+            except OSError:
+                pass
+            pids.remove(pid)
+        if not pids or time.monotonic() >= end:
+            return
+        time.sleep(0.0005)
 
 
 def bounded_calls(paths: list, fn, timeout_s: float) -> tuple:
-    """soma_lib.disk_usage's watchdog pattern, generalized: fn(path) for each path in
-    parallel daemon threads under one shared deadline. Returns (results {path: value or None on OSError}, hung [paths still running at the deadline])."""
-    results = {}
+    """fn(path) for each path, each in its own short-lived child process, under one shared
+    deadline. Returns (results {path: the list or dict fn returned, else None}, hung [paths
+    unanswered at the deadline]).
 
-    def run(p):
-        try:
-            results[p] = fn(p)
-        except Exception:  # an error that returns is an answer; never a traceback on stderr
-            results[p] = None
-
-    threads = {}
-    for p in paths:
-        t = threading.Thread(target=run, args=(p,), daemon=True)
-        t.start()
-        threads[p] = t
+    Processes, not threads: a thread stuck in an uninterruptible filesystem call keeps the whole
+    hook process, and the stdout pipe the harness reads, alive after exit and after SIGKILL. A
+    child that misses the deadline is killed and left behind."""
+    results, hung, fds, pids = {}, [], {}, []
     deadline = time.monotonic() + timeout_s
-    hung = []
-    for p in paths:
-        threads[p].join(max(0.0, deadline - time.monotonic()))
-        if threads[p].is_alive():
-            hung.append(p)
-    return results, hung
+    for p in dict.fromkeys(paths):
+        rfd, wfd = os.pipe()
+        try:
+            pid = os.fork()
+        except OSError:  # no process to spare: nothing is known about this path
+            os.close(rfd)
+            os.close(wfd)
+            results[p] = None
+            continue
+        if pid == 0:
+            try:
+                _probe_child(fn, p, wfd)
+            finally:
+                os._exit(0)
+        os.close(wfd)
+        fds[rfd] = (p, pid)
+        pids.append(pid)
+    poll = select.poll()
+    for rfd in fds:
+        poll.register(rfd, select.POLLIN | select.POLLHUP)
+    while fds:
+        ready = poll.poll(max(0, math.ceil((deadline - time.monotonic()) * 1000)))
+        if not ready:
+            break
+        for rfd, _ in ready:
+            p, _ = fds.pop(rfd)
+            poll.unregister(rfd)
+            try:
+                results[p] = json.loads(os.read(rfd, 4096) or b"null")
+            except (OSError, ValueError):
+                results[p] = None
+            os.close(rfd)
+    for rfd, (p, pid) in fds.items():
+        hung.append(p)
+        os.close(rfd)
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    _reap(pids, REAP_S)
+    return results, [p for p in paths if p in hung]
 
 
 def _timeout_s() -> float:
@@ -151,7 +255,8 @@ def probe_interval_s() -> float:
 
 
 def stale_mounts(mounts: list, record, now: float, probe=None, timeout_s: float | None = None,
-                 stamps: dict | None = None, interval_s: float = 0.0, stamp=None, reread=None) -> tuple:
+                 stamps: dict | None = None, interval_s: float = 0.0, stamp=None, reread=None,
+                 stuck=None) -> tuple:
     """(stale [mount points], new record {source: time of the last probe that hung}).
 
     mounts: mount points, or (source, mount point) pairs; one probe per source (its first mount
@@ -161,7 +266,8 @@ def stale_mounts(mounts: list, record, now: float, probe=None, timeout_s: float 
     probed and its last result stands. When a probe looks due, reread() (the stamps on disk now,
     one small read) is consulted first, since stamps were read at hook start: a source another
     hook stamped meanwhile is not probed. Due sources are stamped, and stamp(stamps) is called,
-    BEFORE the probe; a hook starting while another probes may still probe once. A record time in the
+    BEFORE the probe; a hook starting while another probes may still probe once. A due source
+    whose earlier probe still hangs (stuck(mount point)) is stale without a new one. A record time in the
     future (clock went backwards) or junk means probe now. Sources no longer listed drop out."""
     probe = PROBE if probe is None else probe
     timeout_s = _timeout_s() if timeout_s is None else timeout_s
@@ -203,6 +309,9 @@ def stale_mounts(mounts: list, record, now: float, probe=None, timeout_s: float 
                     stamp(stamps)
                 except Exception:
                     pass
+    for src in [x for x in to_probe if stuck is not None and stuck(first[x])]:
+        to_probe.remove(src)
+        new[src] = now
     if to_probe:
         _, hung = bounded_calls([first[s] for s in to_probe], probe, timeout_s)
         for src in to_probe:
@@ -262,7 +371,7 @@ def host_reading(proc_root: str, table, record, now: float, stamps=None, stamp=N
     try:
         table_m = net_mount_table(proc_root)
         mounts = net_mounts(proc_root)
-        out["net"] = list(dict.fromkeys([mp for _, mp in table_m] + mounts))
+        out["net"] = risky_mounts(proc_root)
         if mounts:
             if os.environ.get("SOMA_NET_MOUNTS") is None:
                 entries = table_m
@@ -273,7 +382,8 @@ def host_reading(proc_root: str, table, record, now: float, stamps=None, stamp=N
             st = {k: v for k, v in st.items() if _valid_ts(v)}
             out["stale"], out["record"] = stale_mounts(entries, record, now, stamps=st,
                                                        interval_s=probe_interval_s(), stamp=stamp,
-                                                       reread=reread)
+                                                       reread=reread,
+                                                       stuck=lambda mp: probe_stuck(table, mp, proc_root))
             out["stamps"] = st
     except Exception:
         pass

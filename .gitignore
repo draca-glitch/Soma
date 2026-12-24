@@ -7,5 +7,8 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
+# Leftovers of tempfile.mkdtemp in the checkout
+/tmp????????/
+
 # Local agent instructions, not part of the package
 CLAUDE.md

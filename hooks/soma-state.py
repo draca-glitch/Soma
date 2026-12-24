@@ -33,28 +33,18 @@ Usage in settings.json (the hook timeout is in SECONDS):
   }]
 """
 
-import json
 import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from soma_lib import line_for_mode
+from soma_lib import line_for_mode, read_payload
 
 
 def main() -> int:
-    try:
-        raw = sys.stdin.read()
-    except Exception:
-        raw = ""
-    if "<task-notification>" in raw:
+    raw, payload = read_payload()
+    if "<task-notification>" in (raw or ""):
         return 0
-    try:
-        payload = json.loads(raw) if raw.strip() else None
-    except Exception:  # ValueError, RecursionError on absurd nesting, anything else
-        payload = None
-    if not isinstance(payload, dict):
-        payload = None
 
     mode = os.environ.get("SOMA_MODE", "pressure")
     if mode == "off":
