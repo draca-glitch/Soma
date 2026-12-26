@@ -1,6 +1,6 @@
 # Soma
 
-**Author:** [Mikael Wedlund](https://eastblue.se/mikael-wedlund) (`draca-glitch`)
+**Author:** [Mikael Wedlund](https://draca.com/mikael-wedlund) (`draca-glitch`)
 
 **Body-state awareness for AI agents.** The body axis of the self-grounding triad.
 
